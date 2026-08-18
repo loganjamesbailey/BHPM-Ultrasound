@@ -11,27 +11,29 @@ SAMPLE_RATE = 44100  # 44.1 kHz standard
 MIDI_FILENAME = sys.argv[1] if len(sys.argv) > 1 else "beat_adtof_plus.midi"
 OUTPUT_FILENAME = "industrial_bass_loop.wav"
 
-# General MIDI percussion notes (channel 10) used as bass triggers
 DRUM_CHANNEL = 9  # zero-based channel 10
-KICK_NOTES = {35, 36}
-SNARE_NOTES = {38, 40}
-CRASH_NOTES = {49, 57}
 
-TAIL_SECONDS = 1.0       # Silence rendered after the final trigger for release/decay
-MAX_GATE_SECONDS = 0.60  # Cap sustain on widely spaced hits to stay percussive
-GATE_RATIO = 0.85        # 85% gate length for tight industrial articulation
-CRASH_ACCENT_WINDOW = 0.030  # Crash within 30ms of a trigger accents it to full velocity
+# Play the file's nominal-tempo timeline at 110 BPM instead of 120 (x12/11
+# stretch) - matched against the reference render of this MIDI by comb-fitting
+# its onsets.
+PLAYBACK_TEMPO_SCALE = 12.0 / 11.0
+
+TAIL_SECONDS = 2.5  # Rendered after the final hit so the last voices decay out
+
+# Per-voice envelope: the MIDI's note durations are 10ms drum stubs, so the
+# sustain comes from the patch, matching the ringing tone of the reference.
+ATTACK_SECONDS = 0.002
+GATE_SECONDS = 0.15
+RELEASE_SECONDS = 0.45
 
 # ==============================================================================
-# 2. NOTE FREQUENCIES (E Minor Industrial Palette)
+# 2. PITCH MAPPING
 # ==============================================================================
-E1 = 41.20   # Root fundamental
-G1 = 49.00   # Minor 3rd
-A1 = 55.00   # 4th
-D1 = 36.71   # Flat 7th (low)
-D2 = 73.42   # Octave stab
-
-SNARE_NOTE = D2  # Snare hits punch the octave stab
+# The reference render plays each drum-channel MIDI note number literally as a
+# chromatic pitch (35 -> B1, 38 -> D2, 42 -> F#2, 46 -> A#2, 47 -> B2,
+# 49 -> C#3), all hits sounding polyphonically. Map the same way.
+def note_to_freq(note):
+    return 440.0 * 2.0 ** ((note - 69) / 12.0)
 
 # ==============================================================================
 # 3. MIDI PARSING (Standard MIDI File, stdlib only)
@@ -50,9 +52,7 @@ def read_vlq(data, i):
 def parse_midi_note_ons(path):
     """Parse an SMF file into a list of (time_seconds, channel, note, velocity).
 
-    Tick times are converted to seconds via the file's tempo map so triggers
-    land at their real-time positions (ADTOF transcriptions encode the audio
-    timeline in ticks against a nominal tempo).
+    Tick times are converted to seconds via the file's tempo map.
     """
     data = open(path, "rb").read()
     if data[:4] != b"MThd":
@@ -123,30 +123,7 @@ def parse_midi_note_ons(path):
     return events
 
 # ==============================================================================
-# 4. BEAT GRID ESTIMATION
-# ==============================================================================
-def estimate_beat_period(times):
-    """Estimate the beat period by comb-fitting an eighth-note grid (60-200 BPM).
-
-    ADTOF writes real-time onsets against a nominal file tempo, so the musical
-    tempo must be recovered from the onsets themselves. Alignment is scored by
-    the circular-mean magnitude of onset phases against each candidate grid.
-    """
-    best_score, best_period = -1.0, None
-    for bpm10 in range(600, 2001):  # 60.0 .. 200.0 BPM in 0.1 steps
-        eighth = 60.0 / (bpm10 / 10.0) / 2.0
-        c = s = 0.0
-        for t in times:
-            phase = 2.0 * math.pi * ((t / eighth) % 1.0)
-            c += math.cos(phase)
-            s += math.sin(phase)
-        score = math.hypot(c, s) / len(times)
-        if score > best_score:
-            best_score, best_period = score, eighth * 2.0
-    return best_period, best_score
-
-# ==============================================================================
-# 5. TRIGGER MAPPING: Drum hits -> metrically-anchored monophonic bass line
+# 4. TRIGGER MAPPING: every drum hit -> a pitched polyphonic voice
 # ==============================================================================
 print(f"Mapping bass line onto drum groove from '{MIDI_FILENAME}'...")
 
@@ -155,97 +132,27 @@ note_ons = [(t, n, v) for t, ch, n, v in all_events if ch == DRUM_CHANNEL]
 if not note_ons:
     raise SystemExit(f"No drum-channel (10) note-on events found in {MIDI_FILENAME}")
 
-beat_period, grid_score = estimate_beat_period([t for t, _, _ in note_ons])
-print(f"  estimated tempo: {60.0 / beat_period:.1f} BPM (grid alignment {grid_score:.2f})")
-
-kick_times = sorted(t for t, n, _ in note_ons if n in KICK_NOTES)
-crash_times = sorted(t for t, n, _ in note_ons if n in CRASH_NOTES)
-if not kick_times:
-    raise SystemExit("No kick hits to anchor the bass line on")
-grid_origin = kick_times[0]  # First kick defines beat 1 of bar 1
-
-
-def kick_pitch(seconds):
-    """Choose a riff pitch from the hit's metric position, not hit order.
-
-    Strong quarters chug the root; offbeat eighths alternate the color tones
-    (minor 3rd / 4th); the last beat of every 4th bar drops to the flat-7
-    turnaround; 16th-note pickups stay on the root.
-    """
-    beats = (seconds - grid_origin) / beat_period
-    bar = int(beats // 4)
-    pos = round((beats % 4) * 4) / 4  # snap to nearest 16th within the bar
-    if bar % 4 == 3 and pos >= 3.0:
-        return D1
-    frac = pos % 1.0
-    if frac == 0.5:
-        return G1 if (int(pos) % 2 == 0) else A1
-    return E1
-
-
-triggers = []  # (time_seconds, frequency, velocity)
-for seconds, note, velocity in note_ons:
-    if note in KICK_NOTES:
-        triggers.append((seconds, kick_pitch(seconds), velocity))
-    elif note in SNARE_NOTES:
-        triggers.append((seconds, SNARE_NOTE, velocity))
-
-if not triggers:
-    raise SystemExit("No kick or snare hits found to map onto the bass line")
-
-# Crash hits accent the coinciding trigger to full velocity
-for crash_t in crash_times:
-    for idx, (t, freq, vel) in enumerate(triggers):
-        if abs(t - crash_t) <= CRASH_ACCENT_WINDOW:
-            triggers[idx] = (t, freq, 127)
-
+triggers = [(t * PLAYBACK_TEMPO_SCALE, note_to_freq(n), v) for t, n, v in note_ons]
 triggers.sort()
-# Monophonic voice: collapse simultaneous hits, keeping the louder one
-deduped = []
-for trig in triggers:
-    if deduped and trig[0] - deduped[-1][0] < 0.010:
-        if trig[2] > deduped[-1][2]:
-            deduped[-1] = trig
-    else:
-        deduped.append(trig)
-triggers = deduped
 
-print(f"  {len(note_ons)} drum hits -> {len(triggers)} bass triggers")
+print(f"  {len(triggers)} hits mapped to pitched voices "
+      f"({60.0 / (0.5 * PLAYBACK_TEMPO_SCALE):.0f} BPM playback)")
 
 TOTAL_SAMPLES = int((triggers[-1][0] + TAIL_SECONDS) * SAMPLE_RATE)
 
 # ==============================================================================
-# 6. DSP HELPER FUNCTIONS
+# 5. DSP HELPER FUNCTIONS
 # ==============================================================================
 def soft_clip(x, drive=4.5):
     """Digital overdrive saturation using hyperbolic tangent."""
     return math.tanh(drive * x)
 
 # ==============================================================================
-# 7. SYNTHESIS ENGINE
+# 6. SYNTHESIS ENGINE (polyphonic: each hit renders an independent voice)
 # ==============================================================================
 print(f"Rendering {TOTAL_SAMPLES / SAMPLE_RATE:.2f}s of MIDI-locked industrial bass...")
 
-audio_buffer = []
-
-# Oscillator Phase Trackers
-phase_osc1 = 0.0
-phase_osc2 = 0.0
-
-# Chamberlin State Variable Filter (SVF) State
-svf_low = 0.0
-svf_band = 0.0
-
-# 1-Pole Crossover State for clean sub split
-sub_prev = 0.0
-crossover_cutoff = 160.0  # Hz
-sub_alpha = math.exp(-2.0 * math.pi * crossover_cutoff / SAMPLE_RATE)
-
-# DC blocker (one-pole HPF ~10 Hz): tanh of the asymmetric mid/high band
-# rectifies a signal-correlated DC offset that would waste headroom and thump
-dc_in_prev = 0.0
-dc_out_prev = 0.0
-DC_R = 1.0 - (2.0 * math.pi * 10.0 / SAMPLE_RATE)
+audio_buffer = [0.0] * TOTAL_SAMPLES
 
 # Filter envelope settings
 CUTOFF_MIN = 180.0    # Hz
@@ -254,40 +161,23 @@ DECAY_TIME = 0.25     # 250ms decay
 SUSTAIN_LEVEL = 0.20  # 20% sustain
 FILTER_Q = 3.8        # High resonance
 
-# Active-voice state (monophonic, retriggered by each drum-mapped hit)
-trigger_idx = 0
-note_freq = 0.0
-note_start = -1.0
-gate_duration = 0.0
-release_time = 0.05
-vel_scale = 0.0
+VOICE_SECONDS = GATE_SECONDS + RELEASE_SECONDS
+VOICE_SAMPLES = int(VOICE_SECONDS * SAMPLE_RATE)
 
-for sample_idx in range(TOTAL_SAMPLES):
-    t = sample_idx / SAMPLE_RATE
+for onset, note_freq, velocity in triggers:
+    # Squared velocity curve keeps the drummer's dynamics audible
+    vel_scale = 0.30 + 0.70 * (velocity / 127.0) ** 2
 
-    # Retrigger the voice on each mapped drum hit
-    while trigger_idx < len(triggers) and t >= triggers[trigger_idx][0]:
-        onset, freq, velocity = triggers[trigger_idx]
-        note_start = onset
-        note_freq = freq
-        # Squared velocity curve keeps the drummer's dynamics audible
-        vel_scale = 0.30 + 0.70 * (velocity / 127.0) ** 2
-        if trigger_idx + 1 < len(triggers):
-            gap = triggers[trigger_idx + 1][0] - onset
-        else:
-            gap = MAX_GATE_SECONDS
-        gate_duration = min(gap, MAX_GATE_SECONDS) * GATE_RATIO
-        release_time = max(0.015, min(gap, MAX_GATE_SECONDS) - gate_duration)
-        trigger_idx += 1
+    # Per-voice oscillator and filter state
+    phase_osc1 = 0.0
+    phase_osc2 = 0.0
+    svf_low = 0.0
+    svf_band = 0.0
 
-    t_note = t - note_start
+    start_sample = int(onset * SAMPLE_RATE)
+    for s in range(min(VOICE_SAMPLES, TOTAL_SAMPLES - start_sample)):
+        t_note = s / SAMPLE_RATE
 
-    if note_freq == 0.0 or note_start < 0.0:
-        # Silence before the first trigger
-        raw_sample = 0.0
-        amp_env = 0.0
-        cutoff = CUTOFF_MIN
-    else:
         # ----------------------------------------------------------------------
         # 1. Oscillators
         # Osc 1: Sawtooth | Osc 2: Square (+1 octave @ 30% volume)
@@ -302,15 +192,14 @@ for sample_idx in range(TOTAL_SAMPLES):
 
         # ----------------------------------------------------------------------
         # 2. Envelopes
-        # Amp Envelope: 2ms Attack, tight release at gate off
+        # Amp Envelope: 2ms attack, hold through the gate, linear release
         # ----------------------------------------------------------------------
-        if t_note < 0.002:
-            amp_env = t_note / 0.002
-        elif t_note < gate_duration:
+        if t_note < ATTACK_SECONDS:
+            amp_env = t_note / ATTACK_SECONDS
+        elif t_note < GATE_SECONDS:
             amp_env = 1.0
         else:
-            release_t = (t_note - gate_duration) / release_time
-            amp_env = max(0.0, 1.0 - release_t)
+            amp_env = max(0.0, 1.0 - (t_note - GATE_SECONDS) / RELEASE_SECONDS)
         amp_env *= vel_scale
 
         # Filter Envelope: 0ms attack, 250ms decay down to 20% sustain
@@ -321,27 +210,40 @@ for sample_idx in range(TOTAL_SAMPLES):
 
         cutoff = CUTOFF_MIN + (CUTOFF_MAX - CUTOFF_MIN) * filt_env
 
-    # --------------------------------------------------------------------------
-    # 3. Resonant State Variable Filter (SVF)
-    # --------------------------------------------------------------------------
-    f = 2.0 * math.sin(math.pi * min(cutoff, SAMPLE_RATE * 0.45) / SAMPLE_RATE)
-    q = 1.0 / FILTER_Q
+        # ----------------------------------------------------------------------
+        # 3. Resonant State Variable Filter (SVF)
+        # ----------------------------------------------------------------------
+        f = 2.0 * math.sin(math.pi * min(cutoff, SAMPLE_RATE * 0.45) / SAMPLE_RATE)
+        q = 1.0 / FILTER_Q
 
-    svf_low = svf_low + f * svf_band
-    svf_high = raw_sample - svf_low - q * svf_band
-    svf_band = svf_band + f * svf_high
+        svf_low = svf_low + f * svf_band
+        svf_high = raw_sample - svf_low - q * svf_band
+        svf_band = svf_band + f * svf_high
 
-    filtered_sample = svf_low * amp_env
+        audio_buffer[start_sample + s] += svf_low * amp_env
 
-    # --------------------------------------------------------------------------
-    # 4. Multiband Overdrive: Clean Sub + Distorted Mid/Highs
-    # --------------------------------------------------------------------------
+# ==============================================================================
+# 7. MULTIBAND OVERDRIVE ON THE SUMMED MIX: Clean Sub + Distorted Mid/Highs
+# ==============================================================================
+sub_prev = 0.0
+crossover_cutoff = 160.0  # Hz
+sub_alpha = math.exp(-2.0 * math.pi * crossover_cutoff / SAMPLE_RATE)
+
+# DC blocker (one-pole HPF ~10 Hz): tanh of the asymmetric mid/high band
+# rectifies a signal-correlated DC offset that would waste headroom and thump
+dc_in_prev = 0.0
+dc_out_prev = 0.0
+DC_R = 1.0 - (2.0 * math.pi * 10.0 / SAMPLE_RATE)
+
+for idx in range(TOTAL_SAMPLES):
+    mixed = audio_buffer[idx]
+
     # Extract low-end sub via 1-pole LPF
-    sub_prev = (1.0 - sub_alpha) * filtered_sample + sub_alpha * sub_prev
+    sub_prev = (1.0 - sub_alpha) * mixed + sub_alpha * sub_prev
     clean_sub = sub_prev
 
     # High-pass component (mids & highs)
-    mid_high = filtered_sample - clean_sub
+    mid_high = mixed - clean_sub
 
     # Saturated overdrive on mid/highs
     distorted_mid_high = soft_clip(mid_high, drive=5.0)
@@ -353,7 +255,7 @@ for sample_idx in range(TOTAL_SAMPLES):
     dc_out = final_sample - dc_in_prev + DC_R * dc_out_prev
     dc_in_prev = final_sample
     dc_out_prev = dc_out
-    audio_buffer.append(dc_out)
+    audio_buffer[idx] = dc_out
 
 # ==============================================================================
 # 8. MASTERING & WAV EXPORT
