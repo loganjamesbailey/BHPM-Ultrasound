@@ -20,12 +20,6 @@ PLAYBACK_TEMPO_SCALE = 12.0 / 11.0
 
 TAIL_SECONDS = 2.5  # Rendered after the final hit so the last voices decay out
 
-# Per-voice envelope: the MIDI's note durations are 10ms drum stubs, so the
-# sustain comes from the patch, matching the ringing tone of the reference.
-ATTACK_SECONDS = 0.002
-GATE_SECONDS = 0.15
-RELEASE_SECONDS = 0.45
-
 # ==============================================================================
 # 2. PITCH MAPPING
 # ==============================================================================
@@ -36,7 +30,32 @@ def note_to_freq(note):
     return 440.0 * 2.0 ** ((note - 69) / 12.0)
 
 # ==============================================================================
-# 3. MIDI PARSING (Standard MIDI File, stdlib only)
+# 3. VOICE TIMBRE (matched to the reference render)
+# ==============================================================================
+# Measured from the reference: sharp few-ms attack, exponential decay around
+# 18 dB/s (60 dB in ~3.4 s), energy concentrated in partials 2-8 with a weak
+# fundamental (low-register piano voicing), steep rolloff above ~3 kHz, high
+# crest factor, and no distortion. Each voice is additive: a bank of decaying
+# sinusoidal partials with slight inharmonic stretch, upper partials dying
+# faster so the tone darkens as it rings.
+NUM_PARTIALS = 12
+FUNDAMENTAL_LEVEL = 0.015     # Nearly absent fundamental, as in the reference
+BASE_DECAY_DB_S = 15.0        # Decay rate of the fundamental, dB/s
+DECAY_PER_PARTIAL_DB_S = 6.0  # Upper partials decay faster (tone darkens)
+INHARMONICITY = 0.0004        # f_n = n*f0*sqrt(1 + B*n^2) piano-style stretch
+MAX_PARTIAL_HZ = 2800.0       # Reference has no energy above ~3 kHz
+ATTACK_SECONDS = 0.003
+VOICE_FLOOR_DB = 50.0         # Track each partial until it fades this far down
+MAX_VOICE_SECONDS = 3.2
+
+
+def partial_amplitude(n):
+    if n == 1:
+        return FUNDAMENTAL_LEVEL
+    return 1.0 / (1.0 + 0.18 * (n - 2) ** 1.5)
+
+# ==============================================================================
+# 4. MIDI PARSING (Standard MIDI File, stdlib only)
 # ==============================================================================
 def read_vlq(data, i):
     """Read a MIDI variable-length quantity, returning (value, next_index)."""
@@ -123,7 +142,7 @@ def parse_midi_note_ons(path):
     return events
 
 # ==============================================================================
-# 4. BEAT GRID ESTIMATION & QUANTIZATION
+# 5. BEAT GRID ESTIMATION & QUANTIZATION
 # ==============================================================================
 QUANTIZE = True          # Snap hits to the estimated grid
 QUANTIZE_DIVISION = 4    # Grid resolution in subdivisions per beat (4 = 16ths)
@@ -167,7 +186,7 @@ def quantize_times(times, division):
     return snapped
 
 # ==============================================================================
-# 5. TRIGGER MAPPING: every drum hit -> a pitched polyphonic voice
+# 6. TRIGGER MAPPING: every drum hit -> a pitched polyphonic voice
 # ==============================================================================
 print(f"Mapping bass line onto drum groove from '{MIDI_FILENAME}'...")
 
@@ -188,119 +207,54 @@ print(f"  {len(triggers)} hits mapped to pitched voices "
 TOTAL_SAMPLES = int((triggers[-1][0] + TAIL_SECONDS) * SAMPLE_RATE)
 
 # ==============================================================================
-# 6. DSP HELPER FUNCTIONS
+# 7. SYNTHESIS ENGINE (additive: each hit is a bank of decaying partials)
 # ==============================================================================
-def soft_clip(x, drive=4.5):
-    """Digital overdrive saturation using hyperbolic tangent."""
-    return math.tanh(drive * x)
-
-# ==============================================================================
-# 7. SYNTHESIS ENGINE (polyphonic: each hit renders an independent voice)
-# ==============================================================================
-print(f"Rendering {TOTAL_SAMPLES / SAMPLE_RATE:.2f}s of MIDI-locked industrial bass...")
+print(f"Rendering {TOTAL_SAMPLES / SAMPLE_RATE:.2f}s of MIDI-locked bass...")
 
 audio_buffer = [0.0] * TOTAL_SAMPLES
+attack_samples = int(ATTACK_SECONDS * SAMPLE_RATE)
 
-# Filter envelope settings
-CUTOFF_MIN = 180.0    # Hz
-CUTOFF_MAX = 4200.0   # Sharp industrial bite peak
-DECAY_TIME = 0.25     # 250ms decay
-SUSTAIN_LEVEL = 0.20  # 20% sustain
-FILTER_Q = 3.8        # High resonance
-
-VOICE_SECONDS = GATE_SECONDS + RELEASE_SECONDS
-VOICE_SAMPLES = int(VOICE_SECONDS * SAMPLE_RATE)
-
-for onset, note_freq, velocity in triggers:
-    # Squared velocity curve keeps the drummer's dynamics audible
-    vel_scale = 0.30 + 0.70 * (velocity / 127.0) ** 2
-
-    # Per-voice oscillator and filter state
-    phase_osc1 = 0.0
-    phase_osc2 = 0.0
-    svf_low = 0.0
-    svf_band = 0.0
-
+for onset, f0, velocity in triggers:
+    vel_scale = 0.25 + 0.75 * (velocity / 127.0) ** 2
     start_sample = int(onset * SAMPLE_RATE)
-    for s in range(min(VOICE_SAMPLES, TOTAL_SAMPLES - start_sample)):
-        t_note = s / SAMPLE_RATE
 
-        # ----------------------------------------------------------------------
-        # 1. Oscillators
-        # Osc 1: Sawtooth | Osc 2: Square (+1 octave @ 30% volume)
-        # ----------------------------------------------------------------------
-        phase_osc1 = (phase_osc1 + note_freq / SAMPLE_RATE) % 1.0
-        saw_wave = 2.0 * phase_osc1 - 1.0
+    for n in range(1, NUM_PARTIALS + 1):
+        freq = n * f0 * math.sqrt(1.0 + INHARMONICITY * n * n)
+        if freq > min(MAX_PARTIAL_HZ, SAMPLE_RATE * 0.45):
+            break
+        amp = partial_amplitude(n) * vel_scale
+        decay_db_s = BASE_DECAY_DB_S + DECAY_PER_PARTIAL_DB_S * (n - 1)
+        # Per-sample exponential decay factor for this partial
+        r = 10.0 ** (-decay_db_s / (20.0 * SAMPLE_RATE))
+        # Track the partial until it falls VOICE_FLOOR_DB below its start
+        dur = min(MAX_VOICE_SECONDS, VOICE_FLOOR_DB / decay_db_s)
+        num = min(int(dur * SAMPLE_RATE), TOTAL_SAMPLES - start_sample)
 
-        phase_osc2 = (phase_osc2 + (note_freq * 2.0) / SAMPLE_RATE) % 1.0
-        sq_wave = 1.0 if phase_osc2 < 0.5 else -1.0
-
-        raw_sample = saw_wave + (sq_wave * 0.30)
-
-        # ----------------------------------------------------------------------
-        # 2. Envelopes
-        # Amp Envelope: 2ms attack, hold through the gate, linear release
-        # ----------------------------------------------------------------------
-        if t_note < ATTACK_SECONDS:
-            amp_env = t_note / ATTACK_SECONDS
-        elif t_note < GATE_SECONDS:
-            amp_env = 1.0
-        else:
-            amp_env = max(0.0, 1.0 - (t_note - GATE_SECONDS) / RELEASE_SECONDS)
-        amp_env *= vel_scale
-
-        # Filter Envelope: 0ms attack, 250ms decay down to 20% sustain
-        if t_note < DECAY_TIME:
-            filt_env = 1.0 - (1.0 - SUSTAIN_LEVEL) * (t_note / DECAY_TIME)
-        else:
-            filt_env = SUSTAIN_LEVEL
-
-        cutoff = CUTOFF_MIN + (CUTOFF_MAX - CUTOFF_MIN) * filt_env
-
-        # ----------------------------------------------------------------------
-        # 3. Resonant State Variable Filter (SVF)
-        # ----------------------------------------------------------------------
-        f = 2.0 * math.sin(math.pi * min(cutoff, SAMPLE_RATE * 0.45) / SAMPLE_RATE)
-        q = 1.0 / FILTER_Q
-
-        svf_low = svf_low + f * svf_band
-        svf_high = raw_sample - svf_low - q * svf_band
-        svf_band = svf_band + f * svf_high
-
-        audio_buffer[start_sample + s] += svf_low * amp_env
+        # Complex phasor oscillator: z *= r * e^{iw}; sample = amp * Im(z)
+        step = complex(r * math.cos(2.0 * math.pi * freq / SAMPLE_RATE),
+                       r * math.sin(2.0 * math.pi * freq / SAMPLE_RATE))
+        z = complex(amp, 0.0)
+        idx = start_sample
+        for s in range(num):
+            z *= step
+            val = z.imag
+            if s < attack_samples:
+                val *= s / attack_samples
+            audio_buffer[idx] += val
+            idx += 1
 
 # ==============================================================================
-# 8. MULTIBAND OVERDRIVE ON THE SUMMED MIX: Clean Sub + Distorted Mid/Highs
+# 8. OUTPUT CONDITIONING
 # ==============================================================================
-sub_prev = 0.0
-crossover_cutoff = 160.0  # Hz
-sub_alpha = math.exp(-2.0 * math.pi * crossover_cutoff / SAMPLE_RATE)
-
-# DC blocker (one-pole HPF ~10 Hz): tanh of the asymmetric mid/high band
-# rectifies a signal-correlated DC offset that would waste headroom and thump
+# DC blocker (one-pole HPF ~10 Hz) - keeps the mix bus centered
 dc_in_prev = 0.0
 dc_out_prev = 0.0
 DC_R = 1.0 - (2.0 * math.pi * 10.0 / SAMPLE_RATE)
 
 for idx in range(TOTAL_SAMPLES):
-    mixed = audio_buffer[idx]
-
-    # Extract low-end sub via 1-pole LPF
-    sub_prev = (1.0 - sub_alpha) * mixed + sub_alpha * sub_prev
-    clean_sub = sub_prev
-
-    # High-pass component (mids & highs)
-    mid_high = mixed - clean_sub
-
-    # Saturated overdrive on mid/highs
-    distorted_mid_high = soft_clip(mid_high, drive=5.0)
-
-    # Sum back together: solid sub punch + aggressive buzzing top
-    final_sample = (clean_sub * 1.15) + (distorted_mid_high * 0.85)
-
-    # DC blocker on the summed output
-    dc_out = final_sample - dc_in_prev + DC_R * dc_out_prev
-    dc_in_prev = final_sample
+    sample = audio_buffer[idx]
+    dc_out = sample - dc_in_prev + DC_R * dc_out_prev
+    dc_in_prev = sample
     dc_out_prev = dc_out
     audio_buffer[idx] = dc_out
 
