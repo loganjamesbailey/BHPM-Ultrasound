@@ -123,7 +123,51 @@ def parse_midi_note_ons(path):
     return events
 
 # ==============================================================================
-# 4. TRIGGER MAPPING: every drum hit -> a pitched polyphonic voice
+# 4. BEAT GRID ESTIMATION & QUANTIZATION
+# ==============================================================================
+QUANTIZE = True          # Snap hits to the estimated grid
+QUANTIZE_DIVISION = 4    # Grid resolution in subdivisions per beat (4 = 16ths)
+
+
+def estimate_beat_period(times):
+    """Estimate the beat period by comb-fitting an eighth-note grid (60-200 BPM).
+
+    ADTOF onsets are unquantized real-time positions, so the musical tempo must
+    be recovered from the onsets themselves. Alignment is scored by the
+    circular-mean magnitude of onset phases against each candidate grid.
+    """
+    best_score, best_period = -1.0, None
+    for bpm10 in range(600, 2001):  # 60.0 .. 200.0 BPM in 0.1 steps
+        eighth = 60.0 / (bpm10 / 10.0) / 2.0
+        c = s = 0.0
+        for t in times:
+            phase = 2.0 * math.pi * ((t / eighth) % 1.0)
+            c += math.cos(phase)
+            s += math.sin(phase)
+        score = math.hypot(c, s) / len(times)
+        if score > best_score:
+            best_score, best_period = score, eighth * 2.0
+    return best_period, best_score
+
+
+def quantize_times(times, division):
+    """Snap each time to the nearest grid subdivision, phase-fitted to the hits."""
+    beat_period, score = estimate_beat_period(times)
+    step = beat_period / division
+    # Grid phase: circular mean of onset phases at the subdivision period
+    c = sum(math.cos(2.0 * math.pi * ((t / step) % 1.0)) for t in times)
+    s = sum(math.sin(2.0 * math.pi * ((t / step) % 1.0)) for t in times)
+    offset = (math.atan2(s, c) / (2.0 * math.pi)) * step % step
+    snapped = [max(0.0, round((t - offset) / step) * step + offset) for t in times]
+    shift_ms = [abs(a - b) * 1000.0 for a, b in zip(snapped, times)]
+    shift_ms.sort()
+    print(f"  quantized to 1/{division * 4} grid at {60.0 / beat_period:.1f} BPM "
+          f"(fit {score:.2f}); median shift {shift_ms[len(shift_ms) // 2]:.0f}ms, "
+          f"max {shift_ms[-1]:.0f}ms")
+    return snapped
+
+# ==============================================================================
+# 5. TRIGGER MAPPING: every drum hit -> a pitched polyphonic voice
 # ==============================================================================
 print(f"Mapping bass line onto drum groove from '{MIDI_FILENAME}'...")
 
@@ -132,7 +176,10 @@ note_ons = [(t, n, v) for t, ch, n, v in all_events if ch == DRUM_CHANNEL]
 if not note_ons:
     raise SystemExit(f"No drum-channel (10) note-on events found in {MIDI_FILENAME}")
 
-triggers = [(t * PLAYBACK_TEMPO_SCALE, note_to_freq(n), v) for t, n, v in note_ons]
+times = [t * PLAYBACK_TEMPO_SCALE for t, _, _ in note_ons]
+if QUANTIZE:
+    times = quantize_times(times, QUANTIZE_DIVISION)
+triggers = [(qt, note_to_freq(n), v) for qt, (_, n, v) in zip(times, note_ons)]
 triggers.sort()
 
 print(f"  {len(triggers)} hits mapped to pitched voices "
@@ -141,14 +188,14 @@ print(f"  {len(triggers)} hits mapped to pitched voices "
 TOTAL_SAMPLES = int((triggers[-1][0] + TAIL_SECONDS) * SAMPLE_RATE)
 
 # ==============================================================================
-# 5. DSP HELPER FUNCTIONS
+# 6. DSP HELPER FUNCTIONS
 # ==============================================================================
 def soft_clip(x, drive=4.5):
     """Digital overdrive saturation using hyperbolic tangent."""
     return math.tanh(drive * x)
 
 # ==============================================================================
-# 6. SYNTHESIS ENGINE (polyphonic: each hit renders an independent voice)
+# 7. SYNTHESIS ENGINE (polyphonic: each hit renders an independent voice)
 # ==============================================================================
 print(f"Rendering {TOTAL_SAMPLES / SAMPLE_RATE:.2f}s of MIDI-locked industrial bass...")
 
@@ -223,7 +270,7 @@ for onset, note_freq, velocity in triggers:
         audio_buffer[start_sample + s] += svf_low * amp_env
 
 # ==============================================================================
-# 7. MULTIBAND OVERDRIVE ON THE SUMMED MIX: Clean Sub + Distorted Mid/Highs
+# 8. MULTIBAND OVERDRIVE ON THE SUMMED MIX: Clean Sub + Distorted Mid/Highs
 # ==============================================================================
 sub_prev = 0.0
 crossover_cutoff = 160.0  # Hz
@@ -258,7 +305,7 @@ for idx in range(TOTAL_SAMPLES):
     audio_buffer[idx] = dc_out
 
 # ==============================================================================
-# 8. MASTERING & WAV EXPORT
+# 9. MASTERING & WAV EXPORT
 # ==============================================================================
 # Peak normalization to -0.5 dB
 max_peak = max(abs(x) for x in audio_buffer) or 1.0
