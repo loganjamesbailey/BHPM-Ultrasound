@@ -12,12 +12,15 @@ MIDI_FILENAME = sys.argv[1] if len(sys.argv) > 1 else "beat_adtof_plus.midi"
 OUTPUT_FILENAME = "industrial_bass_loop.wav"
 
 # General MIDI percussion notes (channel 10) used as bass triggers
+DRUM_CHANNEL = 9  # zero-based channel 10
 KICK_NOTES = {35, 36}
 SNARE_NOTES = {38, 40}
+CRASH_NOTES = {49, 57}
 
 TAIL_SECONDS = 1.0       # Silence rendered after the final trigger for release/decay
 MAX_GATE_SECONDS = 0.60  # Cap sustain on widely spaced hits to stay percussive
 GATE_RATIO = 0.85        # 85% gate length for tight industrial articulation
+CRASH_ACCENT_WINDOW = 0.030  # Crash within 30ms of a trigger accents it to full velocity
 
 # ==============================================================================
 # 2. NOTE FREQUENCIES (E Minor Industrial Palette)
@@ -28,9 +31,7 @@ A1 = 55.00   # 4th
 D1 = 36.71   # Flat 7th (low)
 D2 = 73.42   # Octave stab
 
-# Kick hits walk through this riff cycle; snare hits punch the octave stab.
-KICK_RIFF = [E1, E1, G1, E1, E1, A1, E1, D1]
-SNARE_NOTE = D2
+SNARE_NOTE = D2  # Snare hits punch the octave stab
 
 # ==============================================================================
 # 3. MIDI PARSING (Standard MIDI File, stdlib only)
@@ -47,7 +48,7 @@ def read_vlq(data, i):
 
 
 def parse_midi_note_ons(path):
-    """Parse an SMF file into a list of (time_seconds, note, velocity) note-ons.
+    """Parse an SMF file into a list of (time_seconds, channel, note, velocity).
 
     Tick times are converted to seconds via the file's tempo map so triggers
     land at their real-time positions (ADTOF transcriptions encode the audio
@@ -60,7 +61,7 @@ def parse_midi_note_ons(path):
     if division & 0x8000:
         raise ValueError("SMPTE time division is not supported")
 
-    note_ons = []          # (abs_tick, note, velocity)
+    note_ons = []          # (abs_tick, channel, note, velocity)
     tempo_map = [(0, 500000)]  # (abs_tick, microseconds per quarter note)
 
     i = 14
@@ -76,27 +77,32 @@ def parse_midi_note_ons(path):
             delta, j = read_vlq(data, j)
             tick += delta
             status_byte = data[j]
-            if status_byte == 0xFF:  # Meta event
+            if status_byte == 0xFF:  # Meta event (clears running status per SMF spec)
+                running_status = None
                 meta_type = data[j + 1]
                 meta_len, k = read_vlq(data, j + 2)
                 if meta_type == 0x51:  # Set Tempo
                     tempo = struct.unpack(">I", b"\x00" + data[k:k + 3])[0]
                     tempo_map.append((tick, tempo))
                 j = k + meta_len
-            elif status_byte in (0xF0, 0xF7):  # SysEx
+            elif status_byte in (0xF0, 0xF7):  # SysEx (clears running status)
+                running_status = None
                 sysex_len, k = read_vlq(data, j + 1)
                 j = k + sysex_len
             else:
                 if status_byte & 0x80:
                     running_status = status_byte
                     j += 1
+                if running_status is None:
+                    raise ValueError("Data byte with no running status")
                 status = running_status
                 kind = status & 0xF0
+                channel = status & 0x0F
                 if kind in (0x80, 0x90, 0xA0, 0xB0, 0xE0):
                     d1, d2 = data[j], data[j + 1]
                     j += 2
                     if kind == 0x90 and d2 > 0:
-                        note_ons.append((tick, d1, d2))
+                        note_ons.append((tick, channel, d1, d2))
                 else:  # Program Change / Channel Pressure: one data byte
                     j += 1
         i = end
@@ -104,7 +110,7 @@ def parse_midi_note_ons(path):
     # Convert ticks to seconds through the tempo map
     tempo_map.sort()
     events = []
-    for tick, note, velocity in sorted(note_ons):
+    for tick, channel, note, velocity in sorted(note_ons):
         seconds = 0.0
         prev_tick, prev_tempo = tempo_map[0]
         for change_tick, tempo in tempo_map[1:]:
@@ -113,26 +119,85 @@ def parse_midi_note_ons(path):
             seconds += (change_tick - prev_tick) * prev_tempo / (division * 1e6)
             prev_tick, prev_tempo = change_tick, tempo
         seconds += (tick - prev_tick) * prev_tempo / (division * 1e6)
-        events.append((seconds, note, velocity))
+        events.append((seconds, channel, note, velocity))
     return events
 
 # ==============================================================================
-# 4. TRIGGER MAPPING: Drum hits -> monophonic bass line
+# 4. BEAT GRID ESTIMATION
+# ==============================================================================
+def estimate_beat_period(times):
+    """Estimate the beat period by comb-fitting an eighth-note grid (60-200 BPM).
+
+    ADTOF writes real-time onsets against a nominal file tempo, so the musical
+    tempo must be recovered from the onsets themselves. Alignment is scored by
+    the circular-mean magnitude of onset phases against each candidate grid.
+    """
+    best_score, best_period = -1.0, None
+    for bpm10 in range(600, 2001):  # 60.0 .. 200.0 BPM in 0.1 steps
+        eighth = 60.0 / (bpm10 / 10.0) / 2.0
+        c = s = 0.0
+        for t in times:
+            phase = 2.0 * math.pi * ((t / eighth) % 1.0)
+            c += math.cos(phase)
+            s += math.sin(phase)
+        score = math.hypot(c, s) / len(times)
+        if score > best_score:
+            best_score, best_period = score, eighth * 2.0
+    return best_period, best_score
+
+# ==============================================================================
+# 5. TRIGGER MAPPING: Drum hits -> metrically-anchored monophonic bass line
 # ==============================================================================
 print(f"Mapping bass line onto drum groove from '{MIDI_FILENAME}'...")
 
-note_ons = parse_midi_note_ons(MIDI_FILENAME)
+all_events = parse_midi_note_ons(MIDI_FILENAME)
+note_ons = [(t, n, v) for t, ch, n, v in all_events if ch == DRUM_CHANNEL]
 if not note_ons:
-    raise SystemExit("No note-on events found in MIDI file")
+    raise SystemExit(f"No drum-channel (10) note-on events found in {MIDI_FILENAME}")
+
+beat_period, grid_score = estimate_beat_period([t for t, _, _ in note_ons])
+print(f"  estimated tempo: {60.0 / beat_period:.1f} BPM (grid alignment {grid_score:.2f})")
+
+kick_times = sorted(t for t, n, _ in note_ons if n in KICK_NOTES)
+crash_times = sorted(t for t, n, _ in note_ons if n in CRASH_NOTES)
+if not kick_times:
+    raise SystemExit("No kick hits to anchor the bass line on")
+grid_origin = kick_times[0]  # First kick defines beat 1 of bar 1
+
+
+def kick_pitch(seconds):
+    """Choose a riff pitch from the hit's metric position, not hit order.
+
+    Strong quarters chug the root; offbeat eighths alternate the color tones
+    (minor 3rd / 4th); the last beat of every 4th bar drops to the flat-7
+    turnaround; 16th-note pickups stay on the root.
+    """
+    beats = (seconds - grid_origin) / beat_period
+    bar = int(beats // 4)
+    pos = round((beats % 4) * 4) / 4  # snap to nearest 16th within the bar
+    if bar % 4 == 3 and pos >= 3.0:
+        return D1
+    frac = pos % 1.0
+    if frac == 0.5:
+        return G1 if (int(pos) % 2 == 0) else A1
+    return E1
+
 
 triggers = []  # (time_seconds, frequency, velocity)
-kick_step = 0
 for seconds, note, velocity in note_ons:
     if note in KICK_NOTES:
-        triggers.append((seconds, KICK_RIFF[kick_step % len(KICK_RIFF)], velocity))
-        kick_step += 1
+        triggers.append((seconds, kick_pitch(seconds), velocity))
     elif note in SNARE_NOTES:
         triggers.append((seconds, SNARE_NOTE, velocity))
+
+if not triggers:
+    raise SystemExit("No kick or snare hits found to map onto the bass line")
+
+# Crash hits accent the coinciding trigger to full velocity
+for crash_t in crash_times:
+    for idx, (t, freq, vel) in enumerate(triggers):
+        if abs(t - crash_t) <= CRASH_ACCENT_WINDOW:
+            triggers[idx] = (t, freq, 127)
 
 triggers.sort()
 # Monophonic voice: collapse simultaneous hits, keeping the louder one
@@ -150,14 +215,14 @@ print(f"  {len(note_ons)} drum hits -> {len(triggers)} bass triggers")
 TOTAL_SAMPLES = int((triggers[-1][0] + TAIL_SECONDS) * SAMPLE_RATE)
 
 # ==============================================================================
-# 5. DSP HELPER FUNCTIONS
+# 6. DSP HELPER FUNCTIONS
 # ==============================================================================
 def soft_clip(x, drive=4.5):
     """Digital overdrive saturation using hyperbolic tangent."""
     return math.tanh(drive * x)
 
 # ==============================================================================
-# 6. SYNTHESIS ENGINE
+# 7. SYNTHESIS ENGINE
 # ==============================================================================
 print(f"Rendering {TOTAL_SAMPLES / SAMPLE_RATE:.2f}s of MIDI-locked industrial bass...")
 
@@ -175,6 +240,12 @@ svf_band = 0.0
 sub_prev = 0.0
 crossover_cutoff = 160.0  # Hz
 sub_alpha = math.exp(-2.0 * math.pi * crossover_cutoff / SAMPLE_RATE)
+
+# DC blocker (one-pole HPF ~10 Hz): tanh of the asymmetric mid/high band
+# rectifies a signal-correlated DC offset that would waste headroom and thump
+dc_in_prev = 0.0
+dc_out_prev = 0.0
+DC_R = 1.0 - (2.0 * math.pi * 10.0 / SAMPLE_RATE)
 
 # Filter envelope settings
 CUTOFF_MIN = 180.0    # Hz
@@ -199,7 +270,8 @@ for sample_idx in range(TOTAL_SAMPLES):
         onset, freq, velocity = triggers[trigger_idx]
         note_start = onset
         note_freq = freq
-        vel_scale = 0.45 + 0.55 * (velocity / 127.0)  # Velocity-sensitive accents
+        # Squared velocity curve keeps the drummer's dynamics audible
+        vel_scale = 0.30 + 0.70 * (velocity / 127.0) ** 2
         if trigger_idx + 1 < len(triggers):
             gap = triggers[trigger_idx + 1][0] - onset
         else:
@@ -276,10 +348,15 @@ for sample_idx in range(TOTAL_SAMPLES):
 
     # Sum back together: solid sub punch + aggressive buzzing top
     final_sample = (clean_sub * 1.15) + (distorted_mid_high * 0.85)
-    audio_buffer.append(final_sample)
+
+    # DC blocker on the summed output
+    dc_out = final_sample - dc_in_prev + DC_R * dc_out_prev
+    dc_in_prev = final_sample
+    dc_out_prev = dc_out
+    audio_buffer.append(dc_out)
 
 # ==============================================================================
-# 7. MASTERING & WAV EXPORT
+# 8. MASTERING & WAV EXPORT
 # ==============================================================================
 # Peak normalization to -0.5 dB
 max_peak = max(abs(x) for x in audio_buffer) or 1.0
@@ -291,7 +368,8 @@ for s in audio_buffer:
     norm_s = s * gain
     # Hard clamp protection
     clamped_s = max(-1.0, min(1.0, norm_s))
-    pcm_val = int(clamped_s * 32767.0)
+    pcm_val = int(round(clamped_s * 32767.0))
+    pcm_val = max(-32768, min(32767, pcm_val))
     int16_samples.extend(struct.pack('<h', pcm_val))
 
 with wave.open(OUTPUT_FILENAME, 'w') as wav_file:
