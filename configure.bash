@@ -3,8 +3,8 @@
 
 VDIR="venv"
 
-if [ -d ${VDIR} ]; then
-    rm -rf ${DIR}
+if [ -d "${VDIR}" ]; then
+    rm -rf "${VDIR}"
 fi
 
 python -m venv ${VDIR}

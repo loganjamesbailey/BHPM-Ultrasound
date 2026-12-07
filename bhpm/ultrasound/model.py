@@ -610,7 +610,7 @@ def _hpm(structure, datasets, root_type="gp"):
         elif op == "div":
             return _div(f)
         else:
-            return ValueError("Operator %s not recognized" % str(op))
+            raise ValueError("Operator %s not recognized" % str(op))
 
     # Private data:
     u_ops = tuple([_construct_op(u_funcs["apply"], op) for op in structure.u_operators])

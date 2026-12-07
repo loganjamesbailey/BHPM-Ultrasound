@@ -82,9 +82,12 @@ def sparse_layer(n, mean_funcs, kernel_funcs, likelihood_funcs, safe=True, jitte
 
         assert q_mu.ndim == 1, "For now"
 
+        # Standard KL(q || N(0, K)):
+        # 0.5 * (tr(K^{-1} S) + mu^T K^{-1} mu - k + logdet K - logdet S).
+        # logdetchol returns the log-determinant of the covariance.
         logdets = 0.5 * (logdetchol(ckuu) - logdetchol(q_sqrt))
-        trace = np.power(trtrs(ckuu, q_sqrt), 2).sum()
-        quad = np.power(trtrs(ckuu, q_mu), 2).sum()
+        trace = 0.5 * np.power(trtrs(ckuu, q_sqrt), 2).sum()
+        quad = 0.5 * np.power(trtrs(ckuu, q_mu), 2).sum()
         const = -0.5 * q_mu.size
 
         return logdets + trace + quad + const
@@ -225,7 +228,9 @@ def sparse_layer(n, mean_funcs, kernel_funcs, likelihood_funcs, safe=True, jitte
             params = deepcopy(params)
 
         def f(x):
-            return gaussian_fun(params, rng, x, condition=True)[0]
+            # Posterior mean at the layer's inducing variables.
+            # `condition` is replacement data, not a boolean flag.
+            return gaussian_fun(params, rng, x)[0]
 
         return f
 

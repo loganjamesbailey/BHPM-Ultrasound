@@ -176,6 +176,8 @@ def fcnn(
             loss = n * mean_loss
         elif reduce == "mean":
             loss = mean_loss
+        else:
+            raise ValueError("reduce must be 'sum' or 'mean', got %s" % reduce)
         return loss
 
     def sample_fun_fun(rng, params):

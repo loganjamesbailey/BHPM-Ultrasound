@@ -79,7 +79,7 @@ def point(
             )
             cov = kss - np.sum(alpha * alpha, axis=0)
         else:
-            kss = k(params_input, xs, xs)
+            kss = k_input(params_input, xs, xs)
             cov = kss - alpha.T @ alpha
     if alpha.ndim == 3:  # manually broadcast...big mess unfortunately :(
         dim, n_cond, n = alpha.shape

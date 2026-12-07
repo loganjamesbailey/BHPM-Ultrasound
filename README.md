@@ -8,7 +8,7 @@ Download the required data for the examples
 [here](https://drive.google.com/drive/folders/1e7w4yRblQFoPv_v6a4VibfNW1wVTKhDs?usp=sharing).
 Unzip so that you have the following files relative to this README:
 * `ultrasound_data/Hsample SAW 5MHz n2/wvf.mat`
-* `ultrasound_data/30Jan15 Nist crack 240x240 12x12mm avg20 5MHz 0deg grips/wvf.mat`
+* `ultrasound_data/30Jan15 Nist crack1 240x240 12x12mm avg20 5MHz 0deg grips/wvf.mat`
 
 ### Configuring your environment
 Experiments were run on a desktop running Ubuntu 18.04 with Python 3.7.3 with 

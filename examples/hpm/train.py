@@ -45,7 +45,7 @@ def parse_args():
         "--model-type",
         type=str,
         choices=("ipinn", "bhpm"),
-        default=1,
+        default="bhpm",
         help="Which model to use",
     )
     parser.add_argument(

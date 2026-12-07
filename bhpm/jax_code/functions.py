@@ -23,6 +23,18 @@ def cholesky(a, lower=True, **kwargs):
     return linalg.cholesky(a, lower=lower, **kwargs)
 
 
+def _is_cholesky_failure(exc):
+    """
+    LAPACK reports a failed factorization as LinAlgError, which is not a
+    RuntimeError. The NaN guard below raises RuntimeError. Both mean the
+    factor is unusable and jitter should be tried.
+    """
+
+    if isinstance(exc, RuntimeError):
+        return True
+    return any(cls.__name__ == "LinAlgError" for cls in type(exc).__mro__)
+
+
 def jitchol(a):
     """
     Cholesky that adds jitter on failure.
@@ -36,14 +48,16 @@ def jitchol(a):
 
     try:
         return _safe_cholesky(a)
-    except RuntimeError:
-        pass
+    except Exception as exc:
+        if not _is_cholesky_failure(exc):
+            raise
     j = np.mean(np.diag(a))
     for i in range(10):
         try:
             return _safe_cholesky(a + j * np.power(0.1, 10 - i) * np.eye(*a.shape))
-        except RuntimeError:
-            pass
+        except Exception as exc:
+            if not _is_cholesky_failure(exc):
+                raise
     raise RuntimeError("Cholesky failed!")
 
 
@@ -52,19 +66,33 @@ def jitchol2(x, jitter=1.0e-6):
     A stopgap that tries to add jitter once.
     This can be JIT-ed thanks to jax.lax.cond, but might not be as robust as
     jitchol that tries multiple times before giving up.
+
+    On success the Cholesky factor is returned. The previous lax.cond false
+    branch returned the original matrix (the pre-0.2 cond operand order), which
+    is not a factor.
     """
 
     def _jitchol2_2d(x, jitter):
         # Scale jitter to the matrix at hand
-        jitter = jitter * np.mean(np.diag(x))
-        # return _jc((x, jitter))
+        jitter_scaled = jitter * np.mean(np.diag(x))
         lx = cholesky(x)
+
+        # jax==0.2.7 lax.cond takes one operand. A 5-argument call still binds
+        # to the deprecated form, whose false branch returned `x` rather than
+        # the factor.
+        def _retry(operand):
+            _lx, mat, jitter_scaled = operand
+            return cholesky(mat + jitter_scaled * np.eye(*mat.shape))
+
+        def _keep(operand):
+            factor, _mat, _jitter_scaled = operand
+            return factor
+
         return lax.cond(
             np.any(np.isnan(lx)),
-            x + jitter * np.eye(*x.shape),
-            cholesky,
-            x,
-            lambda _x: _x,
+            _retry,
+            _keep,
+            (lx, x, jitter_scaled),
         )
 
     def _jitchol2_3d(x, jitter):
@@ -73,18 +101,26 @@ def jitchol2(x, jitter=1.0e-6):
         """
         # Scale jitter to the matrices at hand
         # (B,1,1)
-        jitter = (
+        jitter_scaled = (
             1.0e-12
             + jitter * np.array([np.mean(np.diag(xi)) for xi in x])[:, None, None]
         )
-        # return _jc((x, jitter))
         lx = cholesky(x)
+        eye = np.eye(x.shape[1])[None]
+
+        def _retry(operand):
+            _lx, mat, jitter_scaled, eye = operand
+            return cholesky(mat + jitter_scaled * eye)
+
+        def _keep(operand):
+            factor, _mat, _jitter_scaled, _eye = operand
+            return factor
+
         return lax.cond(
             np.any(np.isnan(lx)),
-            x + jitter * np.eye(x.shape[1])[None],
-            cholesky,
-            x,
-            lambda _x: _x,
+            _retry,
+            _keep,
+            (lx, x, jitter_scaled, eye),
         )
 
     return {2: _jitchol2_2d, 3: _jitchol2_3d}[x.ndim](x, jitter)
