@@ -75,9 +75,9 @@ Error: Your Origin token is not scoped for nebulaaudio/BHPM-Ultrasound. This is 
 
 `origin repo mirror detach --yes --json org,name,detached` exited 1 with the same stderr. **VERIFIED.** Mirror status after that attempt is **UNVERIFIED** (the status command never returned a `mirrorStatus`). The first `--json` invocation, without field names, also failed, asking for comma-separated fields. That earlier failure is why the commands above name the fields.
 
-The user instruction for a failed detach is to try the push and record the error. The push result is appended below after `git push -u origin rust-port` (no force).
+The failed detach was followed by `git push -u origin rust-port` (no `--force`), as specified for that case. **VERIFIED:** the push exited 0 and created `rust-port` on the Origin remote. The server reply also printed a GitHub compare URL (`https://github.com/loganjamesbailey/BHPM-Ultrasound/pull/new/rust-port`). No pull request was opened.
 
-Push: not yet attempted.
+Because detach did not run, the inbound mirror copied that push to GitHub. **VERIFIED:** `GET /repos/loganjamesbailey/BHPM-Ultrasound/branches/rust-port` returned `rust-port` at `ccdf77b27a1f8e23943039c7ee4d43430d730f3d`. That branch was not deleted or rewritten afterward. **VERIFIED:** GitHub `master` was still `96cc9a686e9371e82314acf321c9d8dd19dd5f36` after the push, the same commit as local `master`. No force-push was used. Detach is still blocked by the token scope, so a later commit that only updates this section is expected to be mirrored the same way. `master` was not checked out for that commit.
 
 ## Scope that stays blocked
 
